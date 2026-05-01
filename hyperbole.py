@@ -193,7 +193,7 @@ def get_app_platforms():
     return result
 
 
-def cmd_build(pprof=False, release=False, race=False):
+def cmd_build(pprof=False, release=False, race=False, gui=False):
     if not check_build_env():
         return
 
@@ -207,7 +207,7 @@ def cmd_build(pprof=False, release=False, race=False):
     app_commit = get_app_commit()
     lib_version = get_lib_version()
 
-    ldflags = [
+    base_ldflags = [
         "-X",
         APP_SRC_CMD_PKG + ".appVersion=" + app_version,
         "-X",
@@ -225,73 +225,102 @@ def cmd_build(pprof=False, release=False, race=False):
         APP_SRC_CMD_PKG + ".libVersion=" + lib_version,
     ]
     if release:
-        ldflags.append("-s")
-        ldflags.append("-w")
+        base_ldflags.append("-s")
+        base_ldflags.append("-w")
+
+    # Build variants. The default (console) variant is always built.
+    # When --gui is requested AND target is windows, we additionally build a
+    # second binary with `-H=windowsgui` and the `gui` build tag, so it has no
+    # console window when launched from Explorer / shortcuts.
+    variants = [
+        {"name": "console", "suffix": "", "tags": [], "extra_ldflags": [], "windows_only": False},
+    ]
+    if gui:
+        variants.append(
+            {
+                "name": "gui",
+                "suffix": "-tray",
+                "tags": ["gui"],
+                "extra_ldflags": ["-H=windowsgui"],
+                "windows_only": True,
+            }
+        )
 
     for os_name, arch in get_app_platforms():
-        print("Building for %s/%s..." % (os_name, arch))
-
-        out_name = "hysteria-%s-%s" % (os_name, arch)
-        if os_name == "windows":
-            out_name += ".exe"
-
-        env = os.environ.copy()
-        env["GOOS"] = os_name
-        if arch in ARCH_ALIASES:
-            for k, v in ARCH_ALIASES[arch].items():
-                env[k] = v
-        else:
-            env["GOARCH"] = arch
-        if os_name == "android":
-            env["CGO_ENABLED"] = "1"
-            ANDROID_NDK_HOME = (
-                os.environ.get("ANDROID_NDK_HOME")
-                + "/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        for variant in variants:
+            if variant["windows_only"] and os_name != "windows":
+                continue
+            print(
+                "Building %s for %s/%s..." % (variant["name"], os_name, arch)
             )
-            if arch == "arm64":
-                env["CC"] = ANDROID_NDK_HOME + "/aarch64-linux-android29-clang"
-            elif arch == "armv7":
-                env["CC"] = ANDROID_NDK_HOME + "/armv7a-linux-androideabi29-clang"
-            elif arch == "386":
-                env["CC"] = ANDROID_NDK_HOME + "/i686-linux-android29-clang"
-            elif arch == "amd64":
-                env["CC"] = ANDROID_NDK_HOME + "/x86_64-linux-android29-clang"
+
+            out_name = "hysteria%s-%s-%s" % (variant["suffix"], os_name, arch)
+            if os_name == "windows":
+                out_name += ".exe"
+
+            env = os.environ.copy()
+            env["GOOS"] = os_name
+            if arch in ARCH_ALIASES:
+                for k, v in ARCH_ALIASES[arch].items():
+                    env[k] = v
             else:
-                print("Unsupported arch for android: %s" % arch)
-                return
-        else:
-            env["CGO_ENABLED"] = "1" if race else "0"  # Race detector requires cgo
+                env["GOARCH"] = arch
+            if os_name == "android":
+                env["CGO_ENABLED"] = "1"
+                ANDROID_NDK_HOME = (
+                    os.environ.get("ANDROID_NDK_HOME")
+                    + "/toolchains/llvm/prebuilt/linux-x86_64/bin"
+                )
+                if arch == "arm64":
+                    env["CC"] = ANDROID_NDK_HOME + "/aarch64-linux-android29-clang"
+                elif arch == "armv7":
+                    env["CC"] = ANDROID_NDK_HOME + "/armv7a-linux-androideabi29-clang"
+                elif arch == "386":
+                    env["CC"] = ANDROID_NDK_HOME + "/i686-linux-android29-clang"
+                elif arch == "amd64":
+                    env["CC"] = ANDROID_NDK_HOME + "/x86_64-linux-android29-clang"
+                else:
+                    print("Unsupported arch for android: %s" % arch)
+                    return
+            else:
+                env["CGO_ENABLED"] = "1" if race else "0"  # Race detector requires cgo
 
-        plat_ldflags = ldflags.copy()
-        plat_ldflags.append("-X")
-        plat_ldflags.append(APP_SRC_CMD_PKG + ".appPlatform=" + os_name)
-        plat_ldflags.append("-X")
-        plat_ldflags.append(APP_SRC_CMD_PKG + ".appArch=" + arch)
+            plat_ldflags = base_ldflags.copy()
+            plat_ldflags.append("-X")
+            plat_ldflags.append(APP_SRC_CMD_PKG + ".appPlatform=" + os_name)
+            plat_ldflags.append("-X")
+            plat_ldflags.append(APP_SRC_CMD_PKG + ".appArch=" + arch)
+            plat_ldflags.extend(variant["extra_ldflags"])
 
-        cmd = [
-            "go",
-            "build",
-            "-o",
-            os.path.join(BUILD_DIR, out_name),
-            "-ldflags",
-            " ".join(plat_ldflags),
-        ]
-        if pprof:
-            cmd.append("-tags")
-            cmd.append("pprof")
-        if race:
-            cmd.append("-race")
-        if release:
-            cmd.append("-trimpath")
-        cmd.append(APP_SRC_DIR)
+            tags = []
+            if pprof:
+                tags.append("pprof")
+            tags.extend(variant["tags"])
 
-        try:
-            subprocess.check_call(cmd, env=env)
-        except Exception:
-            print("Failed to build for %s/%s" % (os_name, arch))
-            sys.exit(1)
+            cmd = [
+                "go",
+                "build",
+                "-o",
+                os.path.join(BUILD_DIR, out_name),
+                "-ldflags",
+                " ".join(plat_ldflags),
+            ]
+            if tags:
+                cmd.append("-tags")
+                cmd.append(",".join(tags))
+            if race:
+                cmd.append("-race")
+            if release:
+                cmd.append("-trimpath")
+            cmd.append(APP_SRC_DIR)
 
-        print("Built %s" % out_name)
+            try:
+                subprocess.check_call(cmd, env=env)
+            except Exception:
+                print("Failed to build %s for %s/%s" % (variant["name"], os_name, arch))
+                sys.exit(1)
+
+            print("Built %s" % out_name)
 
 
 def cmd_run(args, pprof=False, race=False):
@@ -515,6 +544,12 @@ def main():
     p_build.add_argument(
         "-d", "--race", action="store_true", help="Build with data race detection"
     )
+    p_build.add_argument(
+        "-g",
+        "--gui",
+        action="store_true",
+        help="On Windows targets, also build a console-less hysteria-tray-*.exe (uses -H=windowsgui + tag gui)",
+    )
 
     # Format
     p_cmd.add_parser("format", help="Format the code")
@@ -552,7 +587,7 @@ def main():
     if args.command == "run":
         cmd_run(args.args, args.pprof, args.race)
     elif args.command == "build":
-        cmd_build(args.pprof, args.release, args.race)
+        cmd_build(args.pprof, args.release, args.race, args.gui)
     elif args.command == "format":
         cmd_format()
     elif args.command == "format-check":

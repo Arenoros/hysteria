@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -520,33 +522,179 @@ func runClientCmd(cmd *cobra.Command, args []string) {
 	runClient(defaultViper)
 }
 
-func runClient(v *viper.Viper) {
+// loadClientConfig reads + unmarshals the YAML config from the given viper instance.
+func loadClientConfig(v *viper.Viper) (*clientConfig, error) {
 	if err := v.ReadInConfig(); err != nil {
-		logger.Fatal("failed to read client config", zap.Error(err))
+		return nil, fmt.Errorf("failed to read client config: %w", err)
 	}
-	var config clientConfig
-	if err := v.Unmarshal(&config); err != nil {
-		logger.Fatal("failed to parse client config", zap.Error(err))
+	var cfg clientConfig
+	if err := v.Unmarshal(&cfg); err != nil {
+		return nil, fmt.Errorf("failed to parse client config: %w", err)
 	}
+	return &cfg, nil
+}
 
+// clientHandle is a started in-process client with attached mode runners.
+// Stop() closes all listeners and the underlying hysteria client.
+type clientHandle struct {
+	Client  client.Client
+	stopMu  sync.Mutex
+	stopped bool
+	closers []io.Closer
+	errCh   chan error
+}
+
+// Stop closes all owned listeners and the hysteria client. Safe to call multiple times.
+func (h *clientHandle) Stop() {
+	h.stopMu.Lock()
+	defer h.stopMu.Unlock()
+	if h.stopped {
+		return
+	}
+	h.stopped = true
+	for _, c := range h.closers {
+		_ = c.Close()
+	}
+	if h.Client != nil {
+		_ = h.Client.Close()
+	}
+}
+
+// Err returns a channel that receives the first non-nil error from any registered mode
+// (or nil if all modes finished without error). The channel is closed after one send.
+func (h *clientHandle) Err() <-chan error {
+	return h.errCh
+}
+
+// startClient creates a reconnectable client, sets up all modes from the config, and starts them
+// concurrently. Returns a handle whose Stop() closes everything and whose Err() reports mode failures.
+//
+// onConnect is invoked on every successful (re)connection (count == 1 is the first time).
+// enableUpdateCheck mirrors the existing CLI behaviour of running an update check after first connect.
+func startClient(cfg *clientConfig, onConnect func(*client.HandshakeInfo, int), enableUpdateCheck bool) (*clientHandle, error) {
 	c, err := client.NewReconnectableClient(
-		config.Config,
-		func(c client.Client, info *client.HandshakeInfo, count int) {
-			connectLog(info, count)
-			// On the client side, we start checking for updates after we successfully connect
-			// to the server, which, depending on whether lazy mode is enabled, may or may not
-			// be immediately after the client starts. We don't want the update check request
-			// to interfere with the lazy mode option.
-			if count == 1 && !disableUpdateCheck {
-				go runCheckUpdateClient(c)
+		cfg.Config,
+		func(cli client.Client, info *client.HandshakeInfo, count int) {
+			if onConnect != nil {
+				onConnect(info, count)
 			}
-		}, config.Lazy)
+			if count == 1 && enableUpdateCheck && !disableUpdateCheck {
+				go runCheckUpdateClient(cli)
+			}
+		}, cfg.Lazy)
 	if err != nil {
-		logger.Fatal("failed to initialize client", zap.Error(err))
+		return nil, fmt.Errorf("failed to initialize client: %w", err)
 	}
-	defer c.Close()
 
-	uri := config.URI()
+	h := &clientHandle{Client: c, errCh: make(chan error, 1)}
+
+	addCloser := func(closer io.Closer) {
+		if closer != nil {
+			h.closers = append(h.closers, closer)
+		}
+	}
+
+	var runner clientModeRunner
+	addRun := func(name string, run func() error, closer io.Closer) {
+		runner.Add(name, run)
+		addCloser(closer)
+	}
+
+	if cfg.SOCKS5 != nil {
+		run, closer, err := setupSOCKS5(*cfg.SOCKS5, c)
+		if err != nil {
+			h.Stop()
+			return nil, err
+		}
+		addRun("SOCKS5 server", run, closer)
+	}
+	if cfg.HTTP != nil {
+		run, closer, err := setupHTTP(*cfg.HTTP, c)
+		if err != nil {
+			h.Stop()
+			return nil, err
+		}
+		addRun("HTTP proxy server", run, closer)
+	}
+	if len(cfg.TCPForwarding) > 0 {
+		run, listClosers, err := setupTCPForwarding(cfg.TCPForwarding, c)
+		if err != nil {
+			h.Stop()
+			return nil, err
+		}
+		for _, lc := range listClosers {
+			addCloser(lc)
+		}
+		runner.Add("TCP forwarding", run)
+	}
+	if len(cfg.UDPForwarding) > 0 {
+		run, listClosers, err := setupUDPForwarding(cfg.UDPForwarding, c)
+		if err != nil {
+			h.Stop()
+			return nil, err
+		}
+		for _, lc := range listClosers {
+			addCloser(lc)
+		}
+		runner.Add("UDP forwarding", run)
+	}
+	if cfg.TCPTProxy != nil {
+		run, err := setupTCPTProxy(*cfg.TCPTProxy, c)
+		if err != nil {
+			h.Stop()
+			return nil, err
+		}
+		// TPRoxy uses ListenAndServe with no exposed listener; rely on client.Close() to break it.
+		addRun("TCP transparent proxy", run, nil)
+	}
+	if cfg.UDPTProxy != nil {
+		run, err := setupUDPTProxy(*cfg.UDPTProxy, c)
+		if err != nil {
+			h.Stop()
+			return nil, err
+		}
+		addRun("UDP transparent proxy", run, nil)
+	}
+	if cfg.TCPRedirect != nil {
+		run, err := setupTCPRedirect(*cfg.TCPRedirect, c)
+		if err != nil {
+			h.Stop()
+			return nil, err
+		}
+		addRun("TCP redirect", run, nil)
+	}
+	if cfg.TUN != nil {
+		run, err := setupTUN(*cfg.TUN, c)
+		if err != nil {
+			h.Stop()
+			return nil, err
+		}
+		addRun("TUN", run, nil)
+	}
+
+	go func() {
+		r := runner.Run()
+		if r.OK {
+			h.errCh <- nil
+		} else {
+			if r.Err != nil {
+				h.errCh <- fmt.Errorf("%s: %w", r.Msg, r.Err)
+			} else {
+				h.errCh <- errors.New(r.Msg)
+			}
+		}
+	}()
+
+	return h, nil
+}
+
+func runClient(v *viper.Viper) {
+	cfg, err := loadClientConfig(v)
+	if err != nil {
+		logger.Fatal("failed to load client config", zap.Error(err))
+	}
+
+	uri := cfg.URI()
 	if showQR {
 		logger.Warn("--qr flag is deprecated and will be removed in future release, " +
 			"please use `share` subcommand to generate share URI and QR code")
@@ -554,71 +702,25 @@ func runClient(v *viper.Viper) {
 		utils.PrintQR(uri)
 	}
 
-	// Register modes
-	var runner clientModeRunner
-	if config.SOCKS5 != nil {
-		runner.Add("SOCKS5 server", func() error {
-			return clientSOCKS5(*config.SOCKS5, c)
-		})
+	h, err := startClient(cfg, connectLog, true)
+	if err != nil {
+		logger.Fatal("failed to start client", zap.Error(err))
 	}
-	if config.HTTP != nil {
-		runner.Add("HTTP proxy server", func() error {
-			return clientHTTP(*config.HTTP, c)
-		})
-	}
-	if len(config.TCPForwarding) > 0 {
-		runner.Add("TCP forwarding", func() error {
-			return clientTCPForwarding(config.TCPForwarding, c)
-		})
-	}
-	if len(config.UDPForwarding) > 0 {
-		runner.Add("UDP forwarding", func() error {
-			return clientUDPForwarding(config.UDPForwarding, c)
-		})
-	}
-	if config.TCPTProxy != nil {
-		runner.Add("TCP transparent proxy", func() error {
-			return clientTCPTProxy(*config.TCPTProxy, c)
-		})
-	}
-	if config.UDPTProxy != nil {
-		runner.Add("UDP transparent proxy", func() error {
-			return clientUDPTProxy(*config.UDPTProxy, c)
-		})
-	}
-	if config.TCPRedirect != nil {
-		runner.Add("TCP redirect", func() error {
-			return clientTCPRedirect(*config.TCPRedirect, c)
-		})
-	}
-	if config.TUN != nil {
-		runner.Add("TUN", func() error {
-			return clientTUN(*config.TUN, c)
-		})
-	}
+	defer h.Stop()
 
 	signalChan := make(chan os.Signal, 1)
 	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signalChan)
 
-	runnerChan := make(chan clientModeRunnerResult, 1)
-	go func() {
-		runnerChan <- runner.Run()
-	}()
-
 	select {
 	case <-signalChan:
 		logger.Info("received signal, shutting down gracefully")
-	case r := <-runnerChan:
-		if r.OK {
-			logger.Info(r.Msg)
+	case err := <-h.Err():
+		if err != nil {
+			h.Stop() // ensure full cleanup before Fatal exits
+			logger.Fatal("client mode failure", zap.Error(err))
 		} else {
-			_ = c.Close() // Close the client here as Fatal will exit the program without running defer
-			if r.Err != nil {
-				logger.Fatal(r.Msg, zap.Error(r.Err))
-			} else {
-				logger.Fatal(r.Msg)
-			}
+			logger.Info("finished without error")
 		}
 	}
 }
@@ -669,13 +771,13 @@ func (r *clientModeRunner) Run() clientModeRunnerResult {
 	return clientModeRunnerResult{OK: true, Msg: "finished without error"}
 }
 
-func clientSOCKS5(config socks5Config, c client.Client) error {
+func setupSOCKS5(config socks5Config, c client.Client) (run func() error, closer io.Closer, err error) {
 	if config.Listen == "" {
-		return configError{Field: "listen", Err: errors.New("listen address is empty")}
+		return nil, nil, configError{Field: "socks5.listen", Err: errors.New("listen address is empty")}
 	}
 	l, err := proxymux.ListenSOCKS(config.Listen)
 	if err != nil {
-		return configError{Field: "listen", Err: err}
+		return nil, nil, configError{Field: "socks5.listen", Err: err}
 	}
 	var authFunc func(username, password string) bool
 	username, password := config.Username, config.Password
@@ -690,17 +792,21 @@ func clientSOCKS5(config socks5Config, c client.Client) error {
 		DisableUDP:  config.DisableUDP,
 		EventLogger: &socks5Logger{},
 	}
-	logger.Info("SOCKS5 server listening", zap.String("addr", config.Listen))
-	return s.Serve(l)
+	listenAddr := config.Listen
+	run = func() error {
+		logger.Info("SOCKS5 server listening", zap.String("addr", listenAddr))
+		return s.Serve(l)
+	}
+	return run, l, nil
 }
 
-func clientHTTP(config httpConfig, c client.Client) error {
+func setupHTTP(config httpConfig, c client.Client) (run func() error, closer io.Closer, err error) {
 	if config.Listen == "" {
-		return configError{Field: "listen", Err: errors.New("listen address is empty")}
+		return nil, nil, configError{Field: "http.listen", Err: errors.New("listen address is empty")}
 	}
 	l, err := proxymux.ListenHTTP(config.Listen)
 	if err != nil {
-		return configError{Field: "listen", Err: err}
+		return nil, nil, configError{Field: "http.listen", Err: err}
 	}
 	var authFunc func(username, password string) bool
 	username, password := config.Username, config.Password
@@ -718,121 +824,182 @@ func clientHTTP(config httpConfig, c client.Client) error {
 		AuthRealm:   config.Realm,
 		EventLogger: &httpLogger{},
 	}
-	logger.Info("HTTP proxy server listening", zap.String("addr", config.Listen))
-	return h.Serve(l)
+	listenAddr := config.Listen
+	run = func() error {
+		logger.Info("HTTP proxy server listening", zap.String("addr", listenAddr))
+		return h.Serve(l)
+	}
+	return run, l, nil
 }
 
-func clientTCPForwarding(entries []tcpForwardingEntry, c client.Client) error {
-	errChan := make(chan error, len(entries))
+func setupTCPForwarding(entries []tcpForwardingEntry, c client.Client) (run func() error, closers []io.Closer, err error) {
+	type tcpJob struct {
+		remote string
+		listen string
+		l      net.Listener
+	}
+	jobs := make([]tcpJob, 0, len(entries))
+	cleanup := func() {
+		for _, j := range jobs {
+			_ = j.l.Close()
+		}
+	}
 	for _, e := range entries {
 		if e.Listen == "" {
-			return configError{Field: "listen", Err: errors.New("listen address is empty")}
+			cleanup()
+			return nil, nil, configError{Field: "tcpForwarding.listen", Err: errors.New("listen address is empty")}
 		}
 		if e.Remote == "" {
-			return configError{Field: "remote", Err: errors.New("remote address is empty")}
+			cleanup()
+			return nil, nil, configError{Field: "tcpForwarding.remote", Err: errors.New("remote address is empty")}
 		}
 		l, err := correctnet.Listen("tcp", e.Listen)
 		if err != nil {
-			return configError{Field: "listen", Err: err}
+			cleanup()
+			return nil, nil, configError{Field: "tcpForwarding.listen", Err: err}
 		}
-		logger.Info("TCP forwarding listening", zap.String("addr", e.Listen), zap.String("remote", e.Remote))
-		go func(remote string) {
-			t := &forwarding.TCPTunnel{
-				HyClient:    c,
-				Remote:      remote,
-				EventLogger: &tcpLogger{},
-			}
-			errChan <- t.Serve(l)
-		}(e.Remote)
+		jobs = append(jobs, tcpJob{remote: e.Remote, listen: e.Listen, l: l})
 	}
-	// Return if any one of the forwarding fails
-	return <-errChan
+	for _, j := range jobs {
+		closers = append(closers, j.l)
+	}
+	run = func() error {
+		errChan := make(chan error, len(jobs))
+		for _, j := range jobs {
+			logger.Info("TCP forwarding listening", zap.String("addr", j.listen), zap.String("remote", j.remote))
+			go func(j tcpJob) {
+				t := &forwarding.TCPTunnel{
+					HyClient:    c,
+					Remote:      j.remote,
+					EventLogger: &tcpLogger{},
+				}
+				errChan <- t.Serve(j.l)
+			}(j)
+		}
+		return <-errChan
+	}
+	return run, closers, nil
 }
 
-func clientUDPForwarding(entries []udpForwardingEntry, c client.Client) error {
-	errChan := make(chan error, len(entries))
+func setupUDPForwarding(entries []udpForwardingEntry, c client.Client) (run func() error, closers []io.Closer, err error) {
+	type udpJob struct {
+		remote  string
+		listen  string
+		timeout time.Duration
+		pc      net.PacketConn
+	}
+	jobs := make([]udpJob, 0, len(entries))
+	cleanup := func() {
+		for _, j := range jobs {
+			_ = j.pc.Close()
+		}
+	}
 	for _, e := range entries {
 		if e.Listen == "" {
-			return configError{Field: "listen", Err: errors.New("listen address is empty")}
+			cleanup()
+			return nil, nil, configError{Field: "udpForwarding.listen", Err: errors.New("listen address is empty")}
 		}
 		if e.Remote == "" {
-			return configError{Field: "remote", Err: errors.New("remote address is empty")}
+			cleanup()
+			return nil, nil, configError{Field: "udpForwarding.remote", Err: errors.New("remote address is empty")}
 		}
-		l, err := correctnet.ListenPacket("udp", e.Listen)
+		pc, err := correctnet.ListenPacket("udp", e.Listen)
 		if err != nil {
-			return configError{Field: "listen", Err: err}
+			cleanup()
+			return nil, nil, configError{Field: "udpForwarding.listen", Err: err}
 		}
-		logger.Info("UDP forwarding listening", zap.String("addr", e.Listen), zap.String("remote", e.Remote))
-		go func(remote string, timeout time.Duration) {
-			u := &forwarding.UDPTunnel{
-				HyClient:    c,
-				Remote:      remote,
-				Timeout:     timeout,
-				EventLogger: &udpLogger{},
-			}
-			errChan <- u.Serve(l)
-		}(e.Remote, e.Timeout)
+		jobs = append(jobs, udpJob{remote: e.Remote, listen: e.Listen, timeout: e.Timeout, pc: pc})
 	}
-	// Return if any one of the forwarding fails
-	return <-errChan
+	for _, j := range jobs {
+		closers = append(closers, j.pc)
+	}
+	run = func() error {
+		errChan := make(chan error, len(jobs))
+		for _, j := range jobs {
+			logger.Info("UDP forwarding listening", zap.String("addr", j.listen), zap.String("remote", j.remote))
+			go func(j udpJob) {
+				u := &forwarding.UDPTunnel{
+					HyClient:    c,
+					Remote:      j.remote,
+					Timeout:     j.timeout,
+					EventLogger: &udpLogger{},
+				}
+				errChan <- u.Serve(j.pc)
+			}(j)
+		}
+		return <-errChan
+	}
+	return run, closers, nil
 }
 
-func clientTCPTProxy(config tcpTProxyConfig, c client.Client) error {
+func setupTCPTProxy(config tcpTProxyConfig, c client.Client) (run func() error, err error) {
 	if config.Listen == "" {
-		return configError{Field: "listen", Err: errors.New("listen address is empty")}
+		return nil, configError{Field: "tcpTProxy.listen", Err: errors.New("listen address is empty")}
 	}
 	laddr, err := net.ResolveTCPAddr("tcp", config.Listen)
 	if err != nil {
-		return configError{Field: "listen", Err: err}
+		return nil, configError{Field: "tcpTProxy.listen", Err: err}
 	}
 	p := &tproxy.TCPTProxy{
 		HyClient:    c,
 		EventLogger: &tcpTProxyLogger{},
 	}
-	logger.Info("TCP transparent proxy listening", zap.String("addr", config.Listen))
-	return p.ListenAndServe(laddr)
+	listenAddr := config.Listen
+	run = func() error {
+		logger.Info("TCP transparent proxy listening", zap.String("addr", listenAddr))
+		return p.ListenAndServe(laddr)
+	}
+	return run, nil
 }
 
-func clientUDPTProxy(config udpTProxyConfig, c client.Client) error {
+func setupUDPTProxy(config udpTProxyConfig, c client.Client) (run func() error, err error) {
 	if config.Listen == "" {
-		return configError{Field: "listen", Err: errors.New("listen address is empty")}
+		return nil, configError{Field: "udpTProxy.listen", Err: errors.New("listen address is empty")}
 	}
 	laddr, err := net.ResolveUDPAddr("udp", config.Listen)
 	if err != nil {
-		return configError{Field: "listen", Err: err}
+		return nil, configError{Field: "udpTProxy.listen", Err: err}
 	}
 	p := &tproxy.UDPTProxy{
 		HyClient:    c,
 		Timeout:     config.Timeout,
 		EventLogger: &udpTProxyLogger{},
 	}
-	logger.Info("UDP transparent proxy listening", zap.String("addr", config.Listen))
-	return p.ListenAndServe(laddr)
+	listenAddr := config.Listen
+	run = func() error {
+		logger.Info("UDP transparent proxy listening", zap.String("addr", listenAddr))
+		return p.ListenAndServe(laddr)
+	}
+	return run, nil
 }
 
-func clientTCPRedirect(config tcpRedirectConfig, c client.Client) error {
+func setupTCPRedirect(config tcpRedirectConfig, c client.Client) (run func() error, err error) {
 	if config.Listen == "" {
-		return configError{Field: "listen", Err: errors.New("listen address is empty")}
+		return nil, configError{Field: "tcpRedirect.listen", Err: errors.New("listen address is empty")}
 	}
 	laddr, err := net.ResolveTCPAddr("tcp", config.Listen)
 	if err != nil {
-		return configError{Field: "listen", Err: err}
+		return nil, configError{Field: "tcpRedirect.listen", Err: err}
 	}
 	p := &redirect.TCPRedirect{
 		HyClient:    c,
 		EventLogger: &tcpRedirectLogger{},
 	}
-	logger.Info("TCP redirect listening", zap.String("addr", config.Listen))
-	return p.ListenAndServe(laddr)
+	listenAddr := config.Listen
+	run = func() error {
+		logger.Info("TCP redirect listening", zap.String("addr", listenAddr))
+		return p.ListenAndServe(laddr)
+	}
+	return run, nil
 }
 
-func clientTUN(config tunConfig, c client.Client) error {
+func setupTUN(config tunConfig, c client.Client) (run func() error, err error) {
 	supportedPlatforms := []string{"linux", "darwin", "windows", "android"}
 	if !slices.Contains(supportedPlatforms, runtime.GOOS) {
 		logger.Error("TUN is not supported on this platform", zap.String("platform", runtime.GOOS))
 	}
 	if config.Name == "" {
-		return configError{Field: "name", Err: errors.New("name is empty")}
+		return nil, configError{Field: "tun.name", Err: errors.New("name is empty")}
 	}
 	if config.MTU == 0 {
 		config.MTU = 1500
@@ -846,14 +1013,14 @@ func clientTUN(config tunConfig, c client.Client) error {
 	}
 	prefix4, err := netip.ParsePrefix(config.Address.IPv4)
 	if err != nil {
-		return configError{Field: "address.ipv4", Err: err}
+		return nil, configError{Field: "tun.address.ipv4", Err: err}
 	}
 	if config.Address.IPv6 == "" {
 		config.Address.IPv6 = "2001::ffff:ffff:ffff:fff1/126"
 	}
 	prefix6, err := netip.ParsePrefix(config.Address.IPv6)
 	if err != nil {
-		return configError{Field: "address.ipv6", Err: err}
+		return nil, configError{Field: "tun.address.ipv6", Err: err}
 	}
 	server := &tun.Server{
 		HyClient:     c,
@@ -891,25 +1058,29 @@ func clientTUN(config tunConfig, c client.Client) error {
 			return prefixes, nil
 		}
 
-		server.Inet4RouteAddress, err = parsePrefixes("route.ipv4", config.Route.IPv4)
+		server.Inet4RouteAddress, err = parsePrefixes("tun.route.ipv4", config.Route.IPv4)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		server.Inet6RouteAddress, err = parsePrefixes("route.ipv6", config.Route.IPv6)
+		server.Inet6RouteAddress, err = parsePrefixes("tun.route.ipv6", config.Route.IPv6)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		server.Inet4RouteExcludeAddress, err = parsePrefixes("route.ipv4Exclude", config.Route.IPv4Exclude)
+		server.Inet4RouteExcludeAddress, err = parsePrefixes("tun.route.ipv4Exclude", config.Route.IPv4Exclude)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		server.Inet6RouteExcludeAddress, err = parsePrefixes("route.ipv6Exclude", config.Route.IPv6Exclude)
+		server.Inet6RouteExcludeAddress, err = parsePrefixes("tun.route.ipv6Exclude", config.Route.IPv6Exclude)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	logger.Info("TUN listening", zap.String("interface", config.Name))
-	return server.Serve()
+	ifName := config.Name
+	run = func() error {
+		logger.Info("TUN listening", zap.String("interface", ifName))
+		return server.Serve()
+	}
+	return run, nil
 }
 
 // parseServerAddrString parses server address string.

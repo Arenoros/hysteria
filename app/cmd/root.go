@@ -113,6 +113,8 @@ func init() {
 	cobra.MousetrapHelpText = "" // Disable the mousetrap so Windows users can run the exe directly by double-clicking
 	cobra.OnInitialize(initConfig)
 	cobra.OnInitialize(initLogger) // initLogger must come after initConfig as it depends on config
+	registerTrayCmd(rootCmd)       // adds `tray` on Windows; no-op elsewhere
+	registerServiceCmd(rootCmd)    // adds `service` subtree on Windows; no-op elsewhere
 }
 
 func initFlags() {
